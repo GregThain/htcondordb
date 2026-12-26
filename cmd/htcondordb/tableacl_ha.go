@@ -361,6 +361,9 @@ func (h *haRuntime) raftACLRound(coord *consistent.Coordinator, ask func(addr st
 // Whether a key exists is read from this node's store, which on the leader holds every committed
 // entry; a key created by another writer between this check and the batch's apply is written
 // without UPDATE having been checked.
+//
+// A table that holds the client to row-level security is then judged by its policies too
+// (checkBatchRows).
 func batchPrivilegeGate(svc *server.Service, level server.Level, peer server.Peer) func(*consistent.Batch) error {
 	access := svc.ACLs().AccessFor(level, peer)
 	return func(b *consistent.Batch) error {
@@ -390,6 +393,6 @@ func batchPrivilegeGate(svc *server.Service, level server.Level, peer server.Pee
 				return fmt.Errorf("read-only table %q: %s of key %q not permitted", table, what, op.Key)
 			}
 		}
-		return nil
+		return checkBatchRows(svc, level, peer, b, func(table string) bool { return access(table).Rows != nil })
 	}
 }
