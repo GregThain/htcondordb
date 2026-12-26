@@ -624,7 +624,36 @@ type parser struct {
 	// in one clause would then both be called __sub_0, and the first value substituted
 	// would answer for both.
 	scalarSeq int
+	// nesting counts the expressions and subqueries open around the current position; see
+	// maxNesting.
+	nesting int
+	// caseBytes is the ClassAd text CASE expressions have been translated to so far, over the
+	// whole statement; see maxCaseBytes.
+	caseBytes int
 }
+
+// Bounds on what one statement may cost to parse. The daemon parses statements that arrive over
+// Flight SQL, and neither running out of stack nor running out of memory can be recovered from, so
+// each must be a refusal. Both are far past anything written by hand or by a query builder.
+const (
+	// maxNesting is how deeply expressions (a CASE arm, an aggregate's argument) and subqueries may
+	// nest: the parser recurses once or more per level.
+	maxNesting = 64
+	// maxCaseBytes is how much ClassAd text a statement's CASE expressions may translate to.
+	// `CASE x WHEN a ... WHEN b ...` repeats x for every WHEN, so a CASE inside x is repeated too,
+	// and nesting them multiplies the text: the depth bound alone would not contain it.
+	maxCaseBytes = 1 << 20
+)
+
+// enter opens one level of nesting, refusing one past maxNesting. The caller defers leave.
+func (p *parser) enter() error {
+	if p.nesting++; p.nesting > maxNesting {
+		return fmt.Errorf("the statement nests expressions or subqueries more than %d deep", maxNesting)
+	}
+	return nil
+}
+
+func (p *parser) leave() { p.nesting-- }
 
 func (p *parser) atEnd() bool { return p.pos >= len(p.toks) }
 
@@ -736,12 +765,13 @@ func (p *parser) parseStatement() (*Statement, error) {
 // with a clear message.
 func (p *parser) parseExplain() (*Statement, error) {
 	analyze := p.takeKeyword("ANALYZE")
+	// Refused before parsing it, so a run of EXPLAINs is not recursed into.
+	if p.isKeyword("EXPLAIN") {
+		return nil, fmt.Errorf("EXPLAIN cannot wrap another EXPLAIN")
+	}
 	inner, err := p.parseStatement()
 	if err != nil {
 		return nil, err
-	}
-	if inner.Kind == StmtExplain {
-		return nil, fmt.Errorf("EXPLAIN cannot wrap another EXPLAIN")
 	}
 	return &Statement{Kind: StmtExplain, Analyze: analyze, Inner: inner}, nil
 }

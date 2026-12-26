@@ -36,6 +36,10 @@ import (
 // appended to it, so `2 * COUNT(*)` captures as `2 * __agg_0` (see aggexpr.go). CASE arms are
 // captured through this same function, so an aggregate inside one is lifted too.
 func (p *parser) captureExpr(stop func() bool, lift *[]AggCall) (expr, raw string, err error) {
+	defer p.leave()
+	if err := p.enter(); err != nil {
+		return "", "", err
+	}
 	if p.atEnd() || stop() {
 		return "", "", fmt.Errorf("empty expression")
 	}
@@ -265,14 +269,32 @@ func (p *parser) parseCaseExpr(lift *[]AggCall) (string, error) {
 	if !p.takeKeyword("END") {
 		return "", fmt.Errorf("CASE: expected END, got %q", p.peek().text)
 	}
-	for i := len(arms) - 1; i >= 0; i-- {
-		cond := "(" + arms[i].when + ")"
-		if operand != "" {
-			cond = fmt.Sprintf("((%s) == (%s))", operand, arms[i].when)
-		}
-		out = fmt.Sprintf("%s ? (%s) : (%s)", cond, arms[i].then, out)
+	// Charged before it is built, so an oversized translation is never allocated.
+	const armSyntax = len("(() == ()) ? () : ()")
+	size := len("()") + len(out)
+	for _, a := range arms {
+		size += len(operand) + len(a.when) + len(a.then) + armSyntax
 	}
-	return "(" + out + ")", nil
+	if p.caseBytes += size; p.caseBytes > maxCaseBytes {
+		return "", fmt.Errorf("CASE: the statement's CASE expressions expand to more than %d bytes; "+
+			"nest them less deeply, or use the CASE WHEN <condition> form, which does not repeat an operand",
+			maxCaseBytes)
+	}
+	// Written front to back: `c1 ? (r1) : (c2 ? (r2) : (d))`.
+	var b strings.Builder
+	b.Grow(size)
+	b.WriteByte('(')
+	for _, a := range arms {
+		if operand != "" {
+			b.WriteString("((" + operand + ") == (" + a.when + "))")
+		} else {
+			b.WriteString("(" + a.when + ")")
+		}
+		b.WriteString(" ? (" + a.then + ") : (")
+	}
+	b.WriteString(out)
+	b.WriteString(strings.Repeat(")", len(arms)+1))
+	return b.String(), nil
 }
 
 // atCaseArmEnd reports whether the parser sits at a keyword that ends a CASE arm.
