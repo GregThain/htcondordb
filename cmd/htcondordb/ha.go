@@ -79,6 +79,14 @@ func (h *haRuntime) isMember(level server.Level, peer server.Peer) bool {
 	return h.members.Admits(peer)
 }
 
+// admitRaftPeer decides whether a connection may speak raft to this node: a member's may.
+func (h *haRuntime) admitRaftPeer(level server.Level, peer server.Peer) error {
+	if h.isMember(level, peer) {
+		return nil
+	}
+	return fmt.Errorf("%q is not one of this cluster's HTCondorDB daemons (%s)", peer.Session.User, knobHAMembers)
+}
+
 // writesLocally reports whether this node writes its own store: standalone, or a leader-follower
 // leader. A follower and a consistent member do not.
 func (h *haRuntime) writesLocally() bool {
@@ -457,9 +465,23 @@ func (h *haRuntime) startConsistent(ctx context.Context, d *daemon.Daemon, cfg *
 	// which says a build older still may be reading.
 	consistent.InstallProposeHook(svc.RPC(), coord, !wireWrites || svc.SnapshotWriteVersion() == db.SnapshotFormatV1)
 
+	if h.members.Empty() {
+		d.Logger().Warn(logging.DestinationGeneral, "consistent HA: "+knobHAMembers+" is not set, so any peer with "+
+			"DAEMON authorization may join the raft cluster and speak its protocol, which no table privilege or "+
+			"row policy applies to; set it to the identities of this cluster's HTCondorDB daemons")
+	}
+
 	// DBRaft carries the raft transport: hand each accepted CEDAR stream to raft
 	// and block until raft is done with it (so the server keeps the socket open).
+	//
+	// Only from a member. Raft believes what its peers say -- who leads, what is committed -- and
+	// what it commits is applied below every table privilege, so DAEMON alone, which every HTCondor
+	// daemon in a pool may hold, is not enough.
 	srv.Handle(command.DBRaft, func(hctx context.Context, c *cedarserver.Conn) error {
+		if err := h.admitRaftPeer(svc.LevelOf(c), server.PeerOf(c)); err != nil {
+			d.Logger().Warn(logging.DestinationGeneral, "refused a raft connection", "peer", c.RemoteAddr, "err", err.Error())
+			return err
+		}
 		done, err := coord.Layer().DeliverWait(c.Stream)
 		if err != nil {
 			return err
