@@ -73,8 +73,12 @@ func TestGeneratedNesting(t *testing.T) {
 	}
 	// Mixtures. The seed is fixed, so a failure repeats.
 	r := rand.New(rand.NewPCG(1, 2))
-	for range 300 {
-		q, depth := nestPredicate(1+r.IntN(2*maxNesting), func() int { return r.IntN(len(nestForms)) })
+	for i := range 300 {
+		want := 1 + r.IntN(300)
+		if i%60 == 0 { // lowering a deep one is slow, so few reach the bound
+			want = maxNesting - 5 + r.IntN(10)
+		}
+		q, depth := nestPredicate(want, func() int { return r.IntN(len(nestForms)) })
 		checkNested(t, q, depth)
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/PelicanPlatform/classad/classad"
 )
 
 // A predicate nested past maxNesting is refused as unsupported rather than recursed into: a stack
@@ -31,10 +33,24 @@ func TestNestingIsBounded(t *testing.T) {
 	}
 }
 
+// A query builder may parenthesise every step of a chain, which nests once per term.
+func TestParenthesisedChain(t *testing.T) {
+	cols := KindsFromNames(map[string]Kind{"Cpus": KindInt})
+	const terms = 1500
+	q := strings.Repeat("(", terms) + "Cpus = 0" + strings.Repeat(" OR Cpus = 1)", terms)
+	out, err := Lower(q, cols)
+	if err != nil {
+		t.Fatalf("a chain of %d terms was refused: %v", terms, err)
+	}
+	if _, err := classad.ParseExpr(out); err != nil {
+		t.Errorf("the lowered chain does not parse: %v", err)
+	}
+}
+
 // The bound is on nesting, not on length: siblings do not add up.
 func TestNestingBoundIgnoresWidth(t *testing.T) {
 	cols := KindsFromNames(map[string]Kind{"Cpus": KindInt})
-	q := strings.TrimSuffix(strings.Repeat("NOT (Cpus = 1) AND ", 4*maxNesting), " AND ")
+	q := strings.TrimSuffix(strings.Repeat("NOT (Cpus = 1) AND ", maxNesting+100), " AND ")
 	if _, err := Lower(q, cols); err != nil {
 		t.Errorf("a wide, shallow predicate was refused: %v", err)
 	}

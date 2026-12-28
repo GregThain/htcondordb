@@ -148,9 +148,10 @@ func (p polarity) flip() polarity {
 
 // maxNesting bounds how deeply NOT and parentheses may nest. parseUnary recurses once per level,
 // and overflowing a goroutine's stack is a fatal error no recover catches, so without a bound one
-// predicate would end the process -- the daemon, for a predicate that arrived over Flight SQL. It is
-// far past anything a person or a query builder writes.
-const maxNesting = 200
+// predicate would end the process -- the daemon, for a predicate that arrived over Flight SQL. A query
+// builder that parenthesises each step of a chain, `(((a OR b) OR c) OR d)`, nests once per term, so
+// it leaves room for a long one.
+const maxNesting = 2000
 
 type parser struct {
 	depth  int // the NOTs and parentheses open around the current token
