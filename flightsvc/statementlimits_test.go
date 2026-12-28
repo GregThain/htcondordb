@@ -37,6 +37,18 @@ func TestUnauthorizedStatementIsNotParsed(t *testing.T) {
 	}
 }
 
+// A statement refused by one of the parser's limits is told which, not that it is unsupported.
+func TestParserLimitIsReported(t *testing.T) {
+	_, srv, done := harness(t, 1)
+	defer done()
+	const n = 1000
+	q := "SELECT " + strings.Repeat("CASE WHEN ", n) + "1" + strings.Repeat(" THEN 1 END", n) + " FROM ads"
+	_, err := srv.planStatement(context.Background(), q)
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "deep") {
+		t.Errorf("got %v, want InvalidArgument naming the nesting limit", err)
+	}
+}
+
 func TestStatementLengthIsBounded(t *testing.T) {
 	_, srv, done := harness(t, 1)
 	defer done()

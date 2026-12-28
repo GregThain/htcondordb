@@ -298,6 +298,10 @@ func (s *Server) readStatement(ctx context.Context, q string) (query, *analytic,
 			// More use to a reader than "a regexp did not match".
 			return query{}, nil, aerr
 		}
+		var limit *repl.LimitError
+		if errors.As(aerr, &limit) {
+			return query{}, nil, status.Error(codes.InvalidArgument, limit.Error())
+		}
 		return query{}, nil, err
 	}
 	return query{}, an, nil

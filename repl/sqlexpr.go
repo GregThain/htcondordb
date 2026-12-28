@@ -227,6 +227,7 @@ func (p *parser) translateSQL(lift *[]AggCall) (out string, matched bool, err er
 // is consumed by the inner call and never reaches the outer arm's terminator) and, in a
 // SELECT list, aggregates.
 func (p *parser) parseCaseExpr(lift *[]AggCall) (string, error) {
+	charged := p.caseBytes
 	p.pos++ // CASE
 	var operand string
 	// The simple form puts an operand before the first WHEN. Skip the capture when the next
@@ -275,8 +276,9 @@ func (p *parser) parseCaseExpr(lift *[]AggCall) (string, error) {
 	for _, a := range arms {
 		size += len(operand) + len(a.when) + len(a.then) + armSyntax
 	}
-	if p.caseBytes += size; p.caseBytes > maxCaseBytes {
-		return "", fmt.Errorf("CASE: the statement's CASE expressions expand to more than %d bytes; "+
+	// The CASEs parsed since charged are inside this one, whose size counts them.
+	if p.caseBytes = charged + size; p.caseBytes > maxCaseBytes {
+		return "", limitf("CASE: the statement's CASE expressions expand to more than %d bytes; "+
 			"nest them less deeply, or use the CASE WHEN <condition> form, which does not repeat an operand",
 			maxCaseBytes)
 	}

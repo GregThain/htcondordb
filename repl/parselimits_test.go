@@ -22,10 +22,15 @@ func TestParseNestingIsBounded(t *testing.T) {
 	wantParseError(t, "scalar subqueries", "SELECT a FROM t WHERE a = "+rep("(SELECT a FROM t WHERE a = ", over)+"1"+rep(")", over), "deep")
 	wantParseError(t, "derived tables", "SELECT a FROM "+rep("(SELECT a FROM ", over)+"t"+rep(") x", over), "deep")
 	wantParseError(t, "EXPLAIN", rep("EXPLAIN ", over)+"SELECT a FROM t", "EXPLAIN cannot wrap another EXPLAIN")
+	insert := "INSERT INTO s (a, n) SELECT a, COUNT(*) FROM t GROUP BY a"
+	for _, lead := range []string{"", "EXPLAIN "} {
+		wantParseError(t, lead+"CREATE SCHEDULE", rep(lead+"CREATE SCHEDULE s EVERY '1h' AS ", 20_000)+insert, "can be scheduled")
+	}
 
-	ok := "SELECT " + rep("CASE WHEN ", 20) + "true" + rep(" THEN true ELSE false END", 20) + " FROM t"
-	if _, err := Parse(ok); err != nil {
-		t.Errorf("20 nested CASEs: %v", err)
+	// An else-if chain, as a query builder may write one.
+	chain := "SELECT " + rep("CASE WHEN a == 1 THEN 1 ELSE ", 400) + "0" + rep(" END", 400) + " AS x FROM t"
+	if _, err := Parse(chain); err != nil {
+		t.Errorf("400 nested CASEs: %v", err)
 	}
 	// Siblings do not add up.
 	wide := "SELECT " + strings.TrimSuffix(rep("CASE WHEN a THEN 1 END, ", 4*maxNesting), ", ") + " FROM t"
@@ -40,6 +45,25 @@ func TestCaseExpansionIsBounded(t *testing.T) {
 	const n = maxNesting / 2
 	wantParseError(t, "nested operands", "SELECT "+strings.Repeat("CASE ", n)+"a"+
 		strings.Repeat(" WHEN 1 THEN 1 WHEN 2 THEN 2 END", n)+" FROM t", "expand to more than")
+}
+
+// Merging a derived table puts its columns' own names, and in a join its alias, wherever the
+// statement refers to them, so what that adds is bounded.
+func TestDerivedTableRenamingIsBounded(t *testing.T) {
+	long := strings.Repeat("x", 200_000)
+	refs := func(ref string, n int) string { return strings.TrimSuffix(strings.Repeat(ref+" = 1 OR ", n), " OR ") }
+	const want = "adds more than"
+	wantParseError(t, "WHERE", "SELECT a FROM (SELECT "+long+" AS a FROM t) d WHERE "+refs("a", 100_000), want)
+	wantParseError(t, "columns", "SELECT "+strings.Repeat("d.a, ", 1000)+"d.a FROM t JOIN (SELECT "+long+" AS a FROM t) d ON t.b == d.a", want)
+	wantParseError(t, "alias", "SELECT t.b FROM t JOIN (SELECT a FROM t WHERE "+refs("a", 1000)+") "+long+" ON t.b == "+long+".a", want)
+
+	st, err := Parse("SELECT a FROM (SELECT Owner AS a FROM t) d WHERE " + refs("a", 1000))
+	if err != nil {
+		t.Fatalf("an ordinary derived table: %v", err)
+	}
+	if n := strings.Count(st.Where, "Owner"); n != 1000 {
+		t.Errorf("%d references renamed, want 1000", n)
+	}
 }
 
 // A subquery that does not parse is an error, not a nil statement to be filled in.
