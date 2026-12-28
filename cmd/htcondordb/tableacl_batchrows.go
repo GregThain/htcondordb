@@ -6,14 +6,34 @@ import (
 	"net"
 	"time"
 
+	"github.com/PelicanPlatform/classad/db"
 	"github.com/PelicanPlatform/classad/dbrpc"
 
 	"github.com/htcondor/htcondordb/ha/consistent"
 	"github.com/htcondor/htcondordb/server"
 )
 
-// batchRowsTimeout bounds checkBatchRows, which only talks to this process.
-const batchRowsTimeout = 30 * time.Second
+// batchRowsTimeout and batchRowsPerOp bound checkBatchRows, which only talks to this process: they
+// are there so a fault cannot hold the connection for good, and allow far more than a write takes.
+const (
+	batchRowsTimeout = 30 * time.Second
+	batchRowsPerOp   = 5 * time.Millisecond
+)
+
+// judgingCatalog is the daemon's catalog with an empty table in place of each one a batch writes
+// that does not exist yet. Applying the batch creates it, and until then no row of it is stored.
+type judgingCatalog struct {
+	*db.Catalog
+	missing map[string]*db.DB
+}
+
+func (c *judgingCatalog) Table(name string) (*db.DB, bool) {
+	if d, ok := c.Catalog.Table(name); ok {
+		return d, true
+	}
+	d, ok := c.missing[name]
+	return d, ok
+}
 
 // checkBatchRows judges b's writes to the tables subject names by their row-level security.
 //
@@ -45,7 +65,7 @@ func checkBatchRows(svc *server.Service, level server.Level, peer server.Peer, b
 	if len(tables) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), batchRowsTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), batchRowsTimeout+time.Duration(len(b.Ops))*batchRowsPerOp)
 	defer cancel()
 	// The advertisement is this build's own. An attribute a client asks for and the build does not
 	// advertise would read as unknown, so it is reported instead.
@@ -55,12 +75,35 @@ func checkBatchRows(svc *server.Service, level server.Level, peer server.Peer, b
 			return fmt.Errorf("dbrpc advertises no %s, which a client asks for", name)
 		}
 	}
-	srv := dbrpc.NewServerCatalog(svc.Catalog())
+	cat := &judgingCatalog{Catalog: svc.Catalog(), missing: map[string]*db.DB{}}
+	defer func() {
+		for _, d := range cat.missing {
+			_ = d.Close()
+		}
+	}()
+	for _, table := range tables {
+		if _, ok := svc.Catalog().Table(table); ok {
+			continue
+		}
+		d, err := db.Open("") // in memory
+		if err != nil {
+			return err
+		}
+		cat.missing[table] = d
+	}
+	srv := dbrpc.NewServerCatalog(cat)
 	srv.SetProposeHook(func(string, []dbrpc.WriteOp) error { return nil })
 	cp, sp := net.Pipe()
-	go func() { _ = srv.ServeConnOpts(dbrpc.NewStreamConn(sp), svc.ServeOptionsFor(level, peer)) }()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = srv.ServeConnOpts(dbrpc.NewStreamConn(sp), svc.ServeOptionsFor(level, peer))
+	}()
 	client := dbrpc.NewClient(dbrpc.NewStreamConn(cp), dbrpc.WithPeerSessionAttrs(attrs))
-	defer func() { _ = client.Close() }()
+	defer func() {
+		_ = client.Close()
+		<-served // before the stand-in tables close
+	}()
 	for _, table := range tables {
 		if err := checkTableRows(ctx, client, table, ops[table]); err != nil {
 			return err

@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PelicanPlatform/classad/db"
+
 	"github.com/htcondor/htcondordb/ha/consistent"
 	"github.com/htcondor/htcondordb/server"
 )
@@ -50,6 +52,18 @@ func TestRLSBatchGate(t *testing.T) {
 	if err := batchPrivilegeGate(n.svc, server.LevelDaemon, peerOf(aclDmn))(b().DestroyClassAdIn("jobs", "alices")); err != nil {
 		t.Errorf("DAEMON: %v", err)
 	}
+	// A system key is refused whatever the level, on a table without policies too.
+	for _, level := range []server.Level{server.LevelWrite, server.LevelDaemon} {
+		for name, batch := range map[string]*consistent.Batch{
+			"insert":  b().NewClassAdIn("open", db.SystemKey("x"), bobAd),
+			"destroy": b().DestroyClassAdIn("open", db.SystemKey("x")),
+			"change":  b().SetAttributeIn("open", db.SystemKey("x"), "A", "1"),
+		} {
+			if err := batchPrivilegeGate(n.svc, level, peerOf(aclDmn))(batch); err == nil || !strings.Contains(err.Error(), "system key") {
+				t.Errorf("level %v, %s of a system key: err = %v", level, name, err)
+			}
+		}
+	}
 	// Nothing an admitted batch did reached the store.
 	d, _ := n.svc.Catalog().Table("jobs")
 	if _, ok := d.LookupClassAd("new"); ok {
@@ -61,6 +75,28 @@ func TestRLSBatchGate(t *testing.T) {
 	}
 	if _, ok := ad.Lookup("Prio"); ok {
 		t.Error("judging a change stored it")
+	}
+}
+
+// TestRLSBatchGateMissingTable: the first batch to a table creates it, so one whose policies were
+// written first is judged as an empty table, and judging it does not create it.
+func TestRLSBatchGateMissingTable(t *testing.T) {
+	n := newACLNode(t, t.TempDir(), true)
+	writeRow(t, n.svc, "fresh", "x", `User = "bob@ap.example"`)
+	n.mustRun(t, "ALTER TABLE fresh ENABLE ROW LEVEL SECURITY", aclDmn, server.LevelDaemon)
+	n.mustRun(t, `CREATE POLICY own ON fresh USING (same_user(User, current_user()))`, aclDmn, server.LevelDaemon)
+	if err := n.svc.Catalog().DropTable("fresh"); err != nil {
+		t.Fatal(err)
+	}
+	gate := batchPrivilegeGate(n.svc, server.LevelWrite, peerOf(aclBob))
+	if err := gate(consistent.NewBatch().NewClassAdIn("fresh", "1", `User = "bob@ap.example"`)); err != nil {
+		t.Errorf("inserting one's own row: %v", err)
+	}
+	if err := gate(consistent.NewBatch().NewClassAdIn("fresh", "1", `User = "alice@ap.example"`)); err == nil {
+		t.Error("inserting another's row was admitted")
+	}
+	if _, ok := n.svc.Catalog().Table("fresh"); ok {
+		t.Error("judging a batch created the table")
 	}
 }
 
