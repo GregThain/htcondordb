@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	htcondor "github.com/htcondor/golang-htcondor"
 
 	"github.com/htcondor/htcondordb/command"
+	"github.com/htcondor/htcondordb/ha/consistent"
 )
 
 // TestRaftPeerIntegration opens a raft connection to a real consistent-mode daemon. The peer has
@@ -64,5 +66,45 @@ func TestRaftPeerIntegration(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestMismatchedJoinerIntegration: a joiner whose HTCONDORDB_HA_MEMBERS leaves the leader out would,
+// as a voter, refuse the leader's raft connections. The leader does not add it, and goes on writing.
+func TestMismatchedJoinerIntegration(t *testing.T) {
+	if os.Getenv("HTCONDORDB_HA_INTEGRATION") == "" {
+		t.Skip("set HTCONDORDB_HA_INTEGRATION=1 to run the real-binary HA cluster test")
+	}
+	bin, me := htcondordbBinary(t), fsIdentity(t)
+	start := func(name, members, extra string) string {
+		dir := t.TempDir()
+		return rawAddr(startNode(t, bin, dir, writeNodeConfig(t, dir, me, "HTCONDORDB_HA_MODE = consistent\nHTCONDORDB_RAFT_SIZE = 2\n"+
+			"HTCONDORDB_NODE_ID = "+name+"\nHTCONDORDB_HA_MEMBERS = "+members+"\n"+extra)))
+	}
+	leader := start("n1", me, "HTCONDORDB_RAFT_BOOTSTRAP = true\n")
+	cc := controlClient(t, clientConfig(t), leader)
+	apply := func(key string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return cc.Apply(ctx, consistent.NewBatch().NewClassAd(key, "A = 1"))
+	}
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		err := apply("before")
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no write before the joiner: %v", err)
+		}
+	}
+	joiner := start("n2", "htcondordb@other.example", "HTCONDORDB_RAFT_SEED = "+leader+"\n")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := cc.Register(ctx, "n2", joiner); err == nil || !strings.Contains(err.Error(), knobHAMembers) {
+		t.Errorf("registering the mismatched joiner: got %v, want a refusal naming %s", err, knobHAMembers)
+	}
+	time.Sleep(3 * time.Second) // the joiner registers itself every second
+	if err := apply("after"); err != nil {
+		t.Errorf("a write after the joiner was refused: %v", err)
 	}
 }
